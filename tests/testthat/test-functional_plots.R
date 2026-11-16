@@ -53,6 +53,56 @@ plot_fixture_registry <- list(
   },
   diff_model  = function() autograph::res_manynet_diff,
   diffs_model = function() autograph::res_migraph_diff,
+  # A sweep as `infernet::sweep_diffusion()` binds it, made here so that
+  # the test does not need infernet.
+  diffusionSweep = function() {
+    set.seed(123)
+    runs <- lapply(c(0.2, 0.8), function(p) lapply(1:3, function(j) {
+      d <- as.data.frame(manynet::as_diffusion(manynet::play_diffusion(
+        manynet::ison_adolescents, seeds = 1, transmissibility = p, steps = 5)))
+      names(d)[names(d) == "t"] <- "time"
+      data.frame(transmissibility = p, sim = j, d)
+    }))
+    out <- dplyr::as_tibble(do.call(rbind, unlist(runs, recursive = FALSE)))
+    class(out) <- c("diffusionSweep", class(out))
+    attr(out, "vary") <- "transmissibility"
+    out
+  },
+  # The measures of each run as `infernet::sweep_opinion()` binds them.
+  opinionSweep = function() {
+    out <- dplyr::tibble(confidence = rep(c(0.1, 0.3), each = 3), sim = rep(1:3, 2),
+                         clusters = c(5, 6, 5, 2, 2, 1), consensus = c(rep(FALSE, 5), TRUE),
+                         spread = c(0.3, 0.3, 0.28, 0.1, 0.12, 0),
+                         mean = 0.5, steps = 20, settled = TRUE)
+    class(out) <- c("opinionSweep", class(out))
+    attr(out, "vary") <- "confidence"
+    out
+  },
+  diffusionModel = function() {
+    set.seed(123)
+    manynet::as_diffusion(manynet::play_diffusion(manynet::ison_adolescents,
+                                                  seeds = 1,
+                                                  transmissibility = 0.5))
+  },
+  diffusionTransitions = function() {
+    set.seed(123)
+    net <- manynet::play_diffusion(manynet::ison_adolescents, seeds = 1,
+                                   recovery = 0.2)
+    if (!inherits(net, "stocnet")) return(NULL)
+    net$info$transitions
+  },
+  opinionModel = function() {
+    if (!exists("play_opinion", asNamespace("manynet"))) return(NULL)
+    set.seed(123)
+    manynet::as_opinion(manynet::play_opinion(manynet::create_ring(6),
+                                              opinions = stats::runif(6)))
+  },
+  mobilityModel = function() {
+    set.seed(123)
+    places <- manynet::add_node_attribute(manynet::create_lattice(25), "group",
+                                          rep(c(0, 1, NA, 1, 0), 5))
+    manynet::as_mobility(manynet::play_mobility(places, "group"))
+  },
   learn_model = function() {
     set.seed(123)
     manynet::play_learning(manynet::create_ring(6), beliefs = stats::runif(6))
@@ -62,12 +112,21 @@ plot_fixture_registry <- list(
   matrix      = function() manynet::as_matrix(manynet::ison_adolescents),
   netreg      = function() autograph::res_infernet_reg,
   netlm       = function() autograph::res_migraph_reg,
+  # Nothing on CRAN makes a new 'netlogit' since migraph 2.0.0 moved the
+  # regression to infernet, which returns a 'netreg'. A 'netlogit' has the same
+  # fields as a 'netlm', and `plot.netlogit()` reads only those.
   netlogit    = function() {
-    testthat::skip_if_not_installed("migraph")
-    set.seed(123)
-    net <- manynet::add_node_attribute(manynet::ison_adolescents, "smoke",
-                                       rep(c(0, 1), 4))
-    migraph::net_regression(~ alter(smoke), net, times = 20)
+    x <- autograph::res_migraph_reg
+    class(x) <- "netlogit"
+    x
+  },
+  infernetConfusion = function() {
+    # infernet is not in Suggests until it is on CRAN, so skip this class only
+    if (!requireNamespace("infernet", quietly = TRUE)) return(NULL)
+    net <- manynet::mutate_nodes(manynet::ison_adolescents, Age = 12:19)
+    fit <- infernet::estimate_mrqap(. ~ ego(Age) + alter(Age), net,
+                                    times = 20, control = list(seed = 1))
+    infernet::diagnose_confusion(fit, times = 50)
   },
   network_test = function() autograph::res_migraph_test,
   network_measures = function() {
@@ -75,6 +134,7 @@ plot_fixture_registry <- list(
     class(meas) <- c("network_measures", class(meas))
     meas
   },
+  network_measure = function() autograph::res_netrics_robust$failure,
   node_measure = function() {
     testthat::skip_if_not_installed("netrics")
     netrics::node_by_degree(manynet::ison_adolescents)
@@ -117,9 +177,10 @@ test_that("every registered plot method has a fixture and builds", {
     }
     factory <- plot_fixture_registry[[cls]]
     if (is.null(factory)) next # covered elsewhere, see registry comments
-    # suppressWarnings: fixture generators may warn upstream (e.g. migraph)
+    # suppressWarnings: fixture generators may warn upstream (e.g. infernet)
     fixture <- run_or_skip(suppressWarnings(factory()),
                            paste0("plot.", cls), "fixture")
+    if (is.null(fixture)) next # fixture needs a package that is not installed
     p <- run_or_skip(plot(fixture), paste0("plot.", cls), "plot")
     if (is.null(p)) next # methods may validly print a message and return NULL
     # suppressWarnings: data-dependent smoothing warnings (loess etc.) are
@@ -155,6 +216,30 @@ test_that("ergm gof plot obs and sims factor levels are aligned", {
   expect_true(!any(is.na(numeric_vals)),
               info = "Factor levels should be numeric, not R-modified names (e.g. 'X0')")
   expect_equal(numeric_vals, sort(numeric_vals))
+})
+
+test_that("robustness curves plot, alone and together", {
+  skip_on_cran()
+  robust <- autograph::res_netrics_robust
+  expect_buildable(plot(robust$failure))
+  p <- plot(failure = robust$failure, attack = robust$attack)
+  expect_buildable(p)
+  built <- ggplot2::ggplot_build(p)
+  expect_length(unique(built$data[[2]]$colour), 2)
+  expect_equal(p$theme$legend.position, "bottom")
+  expect_equal(levels(p$data$result)[1],
+               paste0("failure (R = ",
+                      format(round(as.numeric(robust$failure), 2), nsmall = 2),
+                      ")"))
+  # Repeated labels are numbered
+  p2 <- plot(robust$failure, robust$failure)
+  expect_match(levels(p2$data$result), "random failure \\([12]\\)")
+})
+
+test_that("a network measure without a curve returns NULL with a message", {
+  meas <- structure(0.5, class = c("network_measure", "numeric"))
+  expect_message(out <- plot(meas), "no curve to plot")
+  expect_null(out)
 })
 
 test_that("network measures over time plot as a trace", {
@@ -315,6 +400,44 @@ test_that("graphs() handles ego networks and changing networks", {
   expect_s3_class(suppressMessages(graphs(uneven)), "patchwork")
 })
 
+test_that("graphs() lays out a list of stocnets with different nodes", {
+  skip_on_cran()
+  # `length()` of a stocnet counts its list parts, not its nodes, so every list
+  # of stocnets was given one shared layout, and the panels with a different
+  # number of nodes failed to build with "arguments imply differing number of
+  # rows" (stocnet/manynet#186). The error comes when the plot is built.
+  built <- function(p) {
+    for (i in seq_along(p$patches$plots)) ggplot2::ggplot_build(p[[i]])
+    ggplot2::ggplot_build(p[[length(p)]])
+    p
+  }
+  ado <- manynet::as_stocnet(manynet::ison_adolescents)
+  lotr <- manynet::as_stocnet(manynet::fict_lotr)
+  egos <- manynet::to_egos(ado)
+  races <- manynet::to_subgraphs(lotr, "Race")
+  expect_s3_class(built(suppressMessages(graphs(egos, waves = 8))), "patchwork")
+  expect_s3_class(built(suppressMessages(graphs(egos, waves = c(2, 4, 6)))),
+                  "patchwork")
+  expect_s3_class(built(suppressMessages(graphs(races, waves = 1:4))),
+                  "patchwork")
+  expect_s3_class(built(suppressMessages(graphs(races))), "patchwork")
+  # networks of equal size but with different nodes do not share a layout
+  expect_false(.same_nodes(egos[c(2, 3)]))
+  expect_true(.same_nodes(list(ado, ado)))
+})
+
+test_that("graphs() draws a single static network with graphr()", {
+  skip_on_cran()
+  # Before, the network was iterated over as if it were a list, and failed with
+  # "invalid to use names()<- on an S4 object of class 'dgCMatrix'".
+  for (net in list(manynet::ison_adolescents,
+                   manynet::as_stocnet(manynet::ison_adolescents))) {
+    p <- suppressMessages(graphs(net))
+    expect_s3_class(p, "ggplot")
+    expect_false(inherits(p, "patchwork"))
+  }
+})
+
 test_that("graphs() splits a bare longitudinal or dynamic network", {
   skip_on_cran()
   # A single longitudinal network (longitudinal but not "changing") is split
@@ -327,6 +450,19 @@ test_that("graphs() splits a bare longitudinal or dynamic network", {
   expect_s3_class(suppressMessages(graphs(manynet::irps_nuclear)), "patchwork")
   # An interval (spell) network is split into per-period snapshots.
   expect_s3_class(suppressMessages(graphs(manynet::irps_wwi)), "patchwork")
+})
+
+test_that("graphs() draws panels with a single signed tie", {
+  skip_on_cran()
+  # The first slices of irps_nuclear hold one tie each. A single value was
+  # passed to the layer as a literal colour, so the shared category
+  # "Negative" reached grid as a colour name and drawing failed.
+  p <- suppressMessages(graphs(manynet::irps_nuclear))
+  for (i in seq_along(p$patches$plots)) expect_no_error(ggplot2::ggplot_build(p[[i]]))
+  expect_no_error(ggplot2::ggplot_build(p[[length(p)]]))
+  grDevices::pdf(NULL)
+  on.exit(grDevices::dev.off())
+  expect_no_error(print(p))
 })
 
 test_that("graphs() splits a longitudinal network with non-character changing attributes", {
